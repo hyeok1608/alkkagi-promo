@@ -10,10 +10,12 @@ queue.csv 에서 status 가 ready 이고 게시 시간이 지난 줄만 골라
 """
 import csv
 import os
+import re
 import subprocess
 import sys
 import time
 from datetime import datetime, timedelta, timezone
+from urllib.parse import quote
 
 import requests
 
@@ -38,9 +40,22 @@ def token(name):
     return v
 
 
+def redact(text):
+    """공개 기록(로그, queue.csv)에 열쇠가 남지 않게 지웁니다."""
+    text = str(text)
+    for name in ('IG_TOKEN', 'THREADS_TOKEN', 'GH_TOKEN'):
+        v = os.environ.get(name, '').strip()
+        if v:
+            text = text.replace(v, '***').replace(quote(v, safe=''), '***')
+    return re.sub(r'(access_token=)[^&\s\'")]+', r'\1***', text)
+
+
 def api(method, url, **params):
-    r = requests.request(method, url, params=params if method == 'GET' else None,
-                         data=params if method != 'GET' else None, timeout=60)
+    try:
+        r = requests.request(method, url, params=params if method == 'GET' else None,
+                             data=params if method != 'GET' else None, timeout=60)
+    except requests.RequestException as e:
+        raise RuntimeError(f'서버 연결 실패: {redact(e)[:200]}') from None
     try:
         body = r.json()
     except ValueError:
@@ -48,7 +63,7 @@ def api(method, url, **params):
     if r.status_code >= 400 or 'error' in body:
         err = body.get('error', body)
         msg = err.get('message', str(err)) if isinstance(err, dict) else str(err)
-        raise RuntimeError(f'{r.status_code} {msg}')
+        raise RuntimeError(redact(f'{r.status_code} {msg}'))
     return body
 
 
@@ -214,8 +229,8 @@ def run_posts():
         except Exception as e:  # 하나가 실패해도 나머지는 계속 진행
             failures += 1
             r['status'] = 'failed'
-            r['result'] = f"{datetime.now(KST):%Y-%m-%d %H:%M} 실패: {e}"[:400]
-            log('  실패:', e)
+            r['result'] = f"{datetime.now(KST):%Y-%m-%d %H:%M} 실패: {redact(e)}"[:400]
+            log('  실패:', redact(e))
         save(rows)
         commit(f"게시 결과: {r['id']} {r['status']}")
     return 1 if failures else 0
@@ -229,7 +244,7 @@ def run_check():
             log(f'{name} 연결 성공: @{me.get("username")}')
         except BaseException as e:
             ok = False
-            log(f'{name} 연결 실패: {e}')
+            log(f'{name} 연결 실패: {redact(e)}')
     rows = load()
     log(f'게시 목록 {len(rows)}줄, 대기 중(ready) {sum(r["status"] == "ready" for r in rows)}줄')
     return 0 if ok else 1
@@ -247,13 +262,17 @@ def run_refresh():
             body = api('GET', url, grant_type=grant, access_token=token(name))
             new = body['access_token']
             days = int(body.get('expires_in', 0)) // 86400
-            subprocess.run(['gh', 'secret', 'set', name, '--body', new,
-                            '--repo', os.environ.get('GITHUB_REPOSITORY', '')], check=True,
-                           stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+            if not os.environ.get('GH_TOKEN'):
+                raise RuntimeError('비밀 저장소에 SECRETS_PAT 가 없어 새 열쇠를 저장하지 못했습니다')
+            # 새 열쇠는 명령줄이 아니라 표준 입력으로 넘깁니다 (오류 문구에 찍히지 않게)
+            p = subprocess.run(['gh', 'secret', 'set', name, '--repo', os.environ.get('GITHUB_REPOSITORY', '')],
+                               input=new, text=True, capture_output=True)
+            if p.returncode:
+                raise RuntimeError('GitHub 비밀 저장소 저장 실패: ' + p.stderr.replace(new, '***')[:200])
             log(f'{name} 갱신 완료 (앞으로 약 {days}일 유효)')
             results.append(True)
         except BaseException as e:
-            log(f'{name} 갱신 실패: {e}')
+            log(f'{name} 갱신 실패: {redact(e)}')
             results.append(False)
     return 0 if all(results) else 1
 
