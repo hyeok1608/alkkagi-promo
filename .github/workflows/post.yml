@@ -6,11 +6,11 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: 'post or check'
+        description: 'check, post or wait'
         required: true
         default: check
         type: choice
-        options: [check, post]
+        options: [check, post, wait]
 
 permissions:
   contents: write
@@ -22,7 +22,7 @@ concurrency:
 jobs:
   post:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 358
     steps:
       - uses: actions/checkout@v5
         with:
@@ -38,4 +38,4 @@ jobs:
         run: |
           git config user.name "alkkagi-bot"
           git config user.email "alkkagi-bot@users.noreply.github.com"
-          python post.py ${{ github.event.inputs.mode || 'post' }}
+          python post.py ${{ github.event.inputs.mode || 'wait' }}
