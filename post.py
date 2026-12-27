@@ -4,7 +4,8 @@ queue.csv 에서 status 가 ready 이고 게시 시간이 지난 줄만 골라
 인스타그램 릴스 또는 쓰레드에 올리고, 결과를 queue.csv 에 다시 적습니다.
 
 실행 방법
-  python post.py            게시 (GitHub Actions 가 30분마다 실행)
+  python post.py            지금 시간이 지난 것만 올리고 바로 끝냄
+  python post.py wait       곧 올릴 것이 있으면 그 시각까지 기다렸다가 올림 (GitHub Actions 예약 실행)
   python post.py check      열쇠가 제대로 작동하는지만 확인 (아무것도 올리지 않음)
   python post.py refresh    열쇠 갱신 (매주 실행, 새 열쇠를 GitHub 비밀 저장소에 다시 저장)
 """
@@ -26,6 +27,8 @@ IG_USER_ID = os.environ.get('IG_USER_ID') or '17841431535971796'  # @alkkagitact
 TH_HOST = 'https://graph.threads.com/v1.0'
 QUEUE = 'queue.csv'
 FIELDS = ['id', 'publish_at_kst', 'platform', 'kind', 'video', 'text', 'topic_tag', 'status', 'result']
+WAIT_MINUTES = 335     # 이 시간 안에 올릴 것이 있으면 기다립니다 (GitHub 작업 하나는 최대 6시간)
+SYNC_SECONDS = 300     # 기다리는 동안 이 간격으로 예정표가 바뀌었는지 다시 확인합니다
 MAX_POSTS_PER_RUN = 3  # 실수로 많이 쌓여도 한 번에 너무 많이 올라가지 않게
 
 
@@ -236,6 +239,52 @@ def run_posts():
     return 1 if failures else 0
 
 
+def sync():
+    """저장소의 최신 예정표를 받아 옵니다. 실패하면 False (옛 예정표로 올리면 중복될 수 있어 올리지 않음)."""
+    if not os.environ.get('GITHUB_ACTIONS'):
+        return True
+    for cmd in (['git', 'fetch', '--quiet', 'origin', 'main'], ['git', 'reset', '--quiet', '--hard', 'origin/main']):
+        if subprocess.run(cmd).returncode:
+            log('최신 예정표를 받지 못했습니다. 잠시 뒤 다시 시도합니다.')
+            return False
+    return True
+
+
+def next_time():
+    """대기 중인 것 가운데 가장 이른 게시 시각 (없으면 None)"""
+    times = []
+    for r in load():
+        if r['status'].lower() == 'ready':
+            try:
+                times.append(parse_time(r['publish_at_kst']))
+            except ValueError:
+                pass
+    return min(times, default=None)
+
+
+def run_wait():
+    """예약 실행이 불규칙해도 제시간에 올라가도록, 곧 올릴 것이 있으면 그 시각까지 기다립니다."""
+    end = datetime.now(KST) + timedelta(minutes=WAIT_MINUTES)
+    code, told = 0, None
+    while True:
+        synced = sync()
+        t = next_time()
+        now = datetime.now(KST)
+        if synced and t and t <= now:
+            code = run_posts() or code
+            t = next_time()
+            now = datetime.now(KST)
+        if t is None or t > end or now > end:
+            log('이번 실행에서 더 기다릴 것이 없어 마칩니다.', f'다음 예정: {t:%m-%d %H:%M}' if t else '')
+            return code
+        if t != told:
+            log(f'다음 게시 {t:%m-%d %H:%M} 까지 기다립니다.')
+            told = t
+        # 시간이 지났는데 남아 있으면(영상 주소 준비 중 등) 1분 뒤 다시 시도
+        left = (t - now).total_seconds()
+        time.sleep(60 if left <= 0 else min(left + 1, SYNC_SECONDS))
+
+
 def run_check():
     ok = True
     for name, fn in (('인스타그램', ig_me), ('쓰레드', th_me)):
@@ -279,4 +328,4 @@ def run_refresh():
 
 if __name__ == '__main__':
     mode = sys.argv[1] if len(sys.argv) > 1 else 'post'
-    sys.exit({'post': run_posts, 'check': run_check, 'refresh': run_refresh}[mode]())
+    sys.exit({'post': run_posts, 'wait': run_wait, 'check': run_check, 'refresh': run_refresh}[mode]())
