@@ -10,6 +10,7 @@ queue.csv 에서 status 가 ready 이고 게시 시간이 지난 줄만 골라
   python post.py refresh    열쇠 갱신 (매주 실행, 새 열쇠를 GitHub 비밀 저장소에 다시 저장)
 """
 import csv
+import json
 import os
 import re
 import subprocess
@@ -90,11 +91,33 @@ def ig_me():
     return api('GET', f'{IG_HOST}/{IG_USER_ID}', fields='id,username', access_token=token('IG_TOKEN'))
 
 
+def cover_ms(video):
+    """covers.json 에 적힌 표지 시점(밀리초). 없거나 읽지 못하면 None 이고, 표지 지정 없이 그대로 올립니다."""
+    try:
+        with open('covers.json', encoding='utf-8') as f:
+            ms = json.load(f).get(video)
+        return int(ms) if ms is not None else None
+    except (OSError, ValueError, TypeError, AttributeError) as e:
+        log('  표지 시점을 읽지 못해 기본 표지로 올립니다:', e)
+        return None
+
+
 def ig_post_reel(item):
     tk = token('IG_TOKEN')
     uid = IG_USER_ID
-    c = api('POST', f'{IG_HOST}/{uid}/media', media_type='REELS', video_url=video_url(item['video']),
-            caption=item['text'], share_to_feed='true', access_token=tk)
+    extra = {}
+    ms = cover_ms(item['video'])
+    if ms is not None:
+        extra['thumb_offset'] = str(ms)
+    base = dict(media_type='REELS', video_url=video_url(item['video']), caption=item['text'],
+                share_to_feed='true', access_token=tk)
+    try:
+        c = api('POST', f'{IG_HOST}/{uid}/media', **base, **extra)
+    except RuntimeError as e:
+        if not extra:
+            raise
+        log('  표지 지정이 거절되어 기본 표지로 다시 시도합니다:', redact(e))  # 아직 게시 전 단계라 중복 게시 위험 없음
+        c = api('POST', f'{IG_HOST}/{uid}/media', **base)
     cid = c['id']
     log('  인스타그램 컨테이너', cid, '처리 대기')
     for _ in range(40):  # 최대 약 10분
